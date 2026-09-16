@@ -36,3 +36,12 @@ dependencies {
 tasks.withType<Test> {
     useJUnitPlatform()
 }
+
+tasks.register<JavaExec>("runBinarySequences") {
+    group = "application"
+    description = "Runs the BinarySequiences main class"
+    mainClass.set("org.granitesecurity.greetings.research.capitol3.BinarySequiences")
+
+    classpath = sourceSets["main"].runtimeClasspath
+    standardInput = System.`in`
+}
