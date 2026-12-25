@@ -3,8 +3,20 @@
 A **roll-your-own commerce stack**: self-hosted, source-available microservices with OAuth2/OIDC baked in end-to-end, 
 an async event-driven order/payment/delivery pipeline, and a fully reactive backend — no per-transaction SaaS fees, no vendor lock-in, you own the data and everything!
 
+**One auth service, many UIs.** Granite Security is multi-tenant at the storefront level: each brand gets its own
+UI, domain and OAuth2 client, and all of them share one `auth-server` and one set of backend services. Two
+storefronts run on it today:
+
+| Storefront | Live at | Code | OAuth2 client |
+|---|---|---|---|
+| Granite Security shop | [granite-security.org](https://granite-security.org) | [`ui-shop/`](ui-shop) | `spa-client-shop` |
+| SI Chocolate | [sichocolate.com](https://sichocolate.com) | [`ui-demo/`](ui-demo) | `spa-client-chocolate` |
+
+See [One backend, many storefronts](#one-backend-many-storefronts) for how it works.
+
 ## Why this stack
 
+- **Multi-tenant storefronts.** Launch another brand by adding a UI, a domain and an OAuth2 client. Login, orders, payment and delivery are already there, and you patch and scale them once.
 - **Customer management, not just checkout.** A dedicated `profile` service owns each user's profile and delivery addresses, auto-provisioned the moment `auth-server` publishes `UserRegistered` — customer data lives in your own database from signup, not a third-party CRM.
 - **OAuth2/OIDC integrated everywhere, not bolted on.** `auth-server` is a real Spring Authorization Server (OIDC provider) issuing JWTs; every downstream service — shop, payment, delivery, profile — independently validates the token as a resource server. The SPA holds the token (authorization code + PKCE) and sends it as a `Bearer` header; the gateway forwards it untouched and decides nothing. Authorization is enforced at each service boundary, never in one place that could be bypassed, with Google federated login supported alongside form login.
 - **Fully asynchronous, event-driven architecture.** Orders, payments, and identity events all flow through Kafka. Shop and payment use the transactional outbox pattern (`OrderPlaced` → `orders.events` → payment/delivery; `PaymentReceived` → `payments.events` → shop) so state transitions are durable and decoupled — no synchronous cross-service calls on the critical path.
@@ -62,8 +74,46 @@ identity.events   auth-server ──>  profile (provisions), notification (email
 | `notification` | 8066 | WebFlux + R2DBC + Kafka | Transactional email (Resend); owns all copy |
 | `balance` | 8067 | WebFlux + R2DBC + Kafka | CHF ledger; pays orders as a payment provider |
 | `accounting` | 8068 | WebFlux + R2DBC + Kafka | The books: journal entries derived from events. Read-only, admin-only, never moves money |
-| `ui-shop` | 5173 | React + Vite + oidc-client-ts | SPA storefront with Stripe Elements |
-| `ui-demo` | — | Static (nginx) | Alternate storefront, same backend |
+| `ui-shop` | 5173 | React + Vite + oidc-client-ts | Storefront for [granite-security.org](https://granite-security.org), with Stripe Elements |
+| `ui-demo` | — | React + Vite + oidc-client-ts | Storefront for [sichocolate.com](https://sichocolate.com), same backend |
+
+## One backend, many storefronts
+
+```mermaid
+flowchart LR
+    A["granite-security.org<br/>ui-shop"] --> G["gateway"]
+    B["sichocolate.com<br/>ui-demo"] --> G
+    C["your next brand<br/>new UI"] -.-> G
+    G --> AUTH["auth-server<br/>one OAuth2 client per UI"]
+    G --> S["shop, payment, delivery,<br/>profile, balance, ..."]
+    S -. "verify token signature" .-> AUTH
+```
+
+| Separate for each storefront | Shared by all storefronts |
+|---|---|
+| UI code, design and domain | `auth-server`, its signing key and the user accounts |
+| OAuth2 client and redirect URI | Gateway and every backend service |
+| Token issuer (`https://<domain>/auth`) | Databases, Kafka and object storage |
+| TLS certificate and route | Product catalog, which a UI can narrow to its own category |
+
+- **Login:** `auth-server` derives the token issuer from the domain the request came in on, so one instance serves every domain. A code issued to one storefront's client can't be redeemed by another's.
+- **Token checks:** each service verifies the signature against the same key and accepts only the issuers listed in `TRUSTED_JWT_ISSUERS`.
+- **Catalog:** `sichocolate.com` shows only the `SI Chocolate` category, while `granite-security.org` shows the whole catalog.
+- **Payment:** redirect payments return the shopper to the storefront they started on, as long as it is listed in `STOREFRONT_ORIGINS`.
+
+**What this is not:** tenants are not isolated from each other. A user has one account that works on every
+storefront, roles such as `ROLE_ADMIN` apply across all of them, and the category filter runs in the UI. This suits
+several brands run by one operator, not unrelated companies that must not see each other's data.
+
+**To add a storefront:**
+
+1. Build the UI. Copy `ui-shop` or `ui-demo` as a starting point.
+2. Register an OAuth2 client for it in `auth-server` (`SecurityConfig.java`), next to `spa-client-shop`.
+3. Add its domain to `TRUSTED_JWT_ISSUERS`, `CORS_ALLOWED_ORIGINS` and `STOREFRONT_ORIGINS`.
+4. Add its deployment, Gateway listeners, routes and DNS, following `k8s/hetzner/app-multi`.
+
+The full story, including what went wrong on the way, is in
+[`docs/blog/multiple-domains.md`](docs/blog/multiple-domains.md).
 
 ## Prerequisites
 
@@ -308,14 +358,14 @@ kubectl -n granite get pods -w
 kubectl -n granite rollout status deployment/gateway
 ```
 
-`k8s/hetzner/` has three overlays, mutually exclusive on domain (each cluster only
-trusts one OAuth2 redirect/issuer host at a time — see `sichocolate.md`):
+`k8s/hetzner/` has three overlays. Apply one at a time. `app-multi` serves both domains
+from one backend and is the default; the other two serve a single domain each:
 
 | Overlay | Front end(s) | Domain |
 |---|---|---|
 | `app` | `ui-shop` only | `granite-security.org` |
 | `app-chocolate` | `ui-demo` only | `sichocolate.com` |
-| `app-multi` | both `ui-shop` and `ui-demo` | current default, runs both simultaneously |
+| `app-multi` (default) | both `ui-shop` and `ui-demo` | `granite-security.org` and `sichocolate.com` |
 
 One-time cluster bootstrap — StorageClass, Traefik/Gateway API, cert-manager, the CoreDNS
 split-horizon override, and populating `secrets-patch.yaml` — is already covered end to
@@ -333,7 +383,8 @@ granite-security/
 ├── payment/             — Stripe payment service (WebFlux + R2DBC)
 ├── delivery/            — Delivery tracking service (WebFlux + R2DBC + Kafka)
 ├── profile/             — User profile & address service (WebFlux + R2DBC)
-├── ui-shop/             — React SPA storefront (Vite + oidc-client-ts)
+├── ui-shop/             — Storefront for granite-security.org (React + Vite + oidc-client-ts)
+├── ui-demo/             — Storefront for sichocolate.com (React + Vite + oidc-client-ts)
 ├── k8s/                 — Kubernetes manifests (base + kind overlay for local clusters)
 ├── k8s/hetzner/         — Kustomize overlays + runbooks for the Hetzner VPS deployment
 ├── smoke-tests/         — Smoke test scripts
